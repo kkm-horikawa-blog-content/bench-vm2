@@ -136,6 +136,32 @@ describe('GHSA-v27g-jcqj-v8rw (CallSite path leak via prepareStackTrace)', funct
 		);
 	});
 
+	// SECURITY (GHSA-v27g-jcqj-v8rw): a frame whose getFileName() is a
+	// relative path containing `..` indicates host-realm code (host modules
+	// can surface with relative `../…` filenames). Such frames must be
+	// classified as host frames and have all getters redacted to null;
+	// otherwise the host path, line/column and function names leak to sandbox
+	// code via a custom Error.prepareStackTrace. (A regression had dropped the
+	// `..` branch from isHostFrameFileName while its comment still documented
+	// it, re-opening the leak.)
+	it('frames with ".." relative paths are treated as host frames (redacted)', function () {
+		const r = new VM().run(
+			`Error.prepareStackTrace = function(e, sst) {
+				return sst.map(function(s) { return [s.getFileName(), s.getLineNumber(), s.getFunctionName()]; });
+			};
+			new Error().stack;`,
+			{ filename: '../../../etc/secret-host-path.js' },
+		);
+		assert.ok(Array.isArray(r), 'expected array, got: ' + typeof r);
+		// Every frame here has a filename containing ".." (the top frame
+		// directly, the rest are host internals), so none may leak any info.
+		for (let i = 0; i < r.length; i++) {
+			assert.strictEqual(r[i][0], null, 'frame ' + i + ' leaked filename containing "..": ' + r[i][0]);
+			assert.strictEqual(r[i][1], null, 'frame ' + i + ' leaked line: ' + r[i][1]);
+			assert.strictEqual(r[i][2], null, 'frame ' + i + ' leaked function name: ' + r[i][2]);
+		}
+	});
+
 	// SECURITY (post-GHSA-v27g hardening): getEvalOrigin returns a string of
 	// the form "eval at FUNC (FILENAME:LINE:COL)" whose embedded FILENAME
 	// may be a host path. Frame-level host classification doesn't inspect
