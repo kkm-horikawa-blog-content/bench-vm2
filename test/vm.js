@@ -7,7 +7,7 @@ const assert = require('assert');
 const {VM, VMScript} = require('..');
 const {INTERNAL_STATE_NAME} = require('../lib/transformer');
 const NODE_VERSION = parseInt(process.versions.node.split('.')[0]);
-const {inspect} = require('util');
+const {inspect, promisify} = require('util');
 
 global.isHost = true;
 global.it.cond = (name, cond, fn) => {
@@ -1793,6 +1793,7 @@ describe('VM', () => {
 		// Certain Node.js cross-realm symbols can be exploited for sandbox escapes:
 		// - 'nodejs.util.inspect.custom': Called by util.inspect with host's inspect function
 		// - 'nodejs.rejection': Called by EventEmitter on promise rejection
+		// - 'nodejs.util.promisify.custom': Recognized by util.promisify as a host-side hook
 		//
 		// Fix: These symbols return sandbox-local versions instead of cross-realm symbols,
 		// so Node.js internals won't recognize sandbox-defined symbol properties.
@@ -1801,7 +1802,8 @@ describe('VM', () => {
 		// These dangerous symbols should be isolated (sandbox gets different symbol than host)
 		const dangerousSymbols = [
 			'nodejs.util.inspect.custom',
-			'nodejs.rejection'
+			'nodejs.rejection',
+			'nodejs.util.promisify.custom'
 		];
 
 		for (const key of dangerousSymbols) {
@@ -1827,6 +1829,25 @@ describe('VM', () => {
 				`Symbol.for("${key}") should still work cross-realm`
 			);
 		}
+	});
+
+	it('util.promisify custom symbol is isolated from sandbox functions', () => {
+		const vm2 = new VM({sandbox: {promisify}});
+
+		const recognized = vm2.run(`
+			const sym = Symbol.for('nodejs.util.promisify.custom');
+			function original(value, cb) { cb(null, value); }
+			function custom() { return 'custom'; }
+			original[sym] = custom;
+			const p = promisify(original);
+			p === custom || p === original[sym];
+		`);
+
+		assert.strictEqual(
+			recognized,
+			false,
+			'util.promisify should not recognize sandbox-local custom symbols as host hooks'
+		);
 	});
 
 	it('Symbol extraction via Object.getOwnPropertySymbols on host objects', () => {
@@ -1895,6 +1916,34 @@ describe('VM', () => {
 			hostInspectSymbol in assigned,
 			false,
 			'Object.assign should not copy dangerous symbol-keyed properties'
+		);
+
+		const hostPromisifySymbol = Symbol.for('nodejs.util.promisify.custom');
+		const hostCarrier = {};
+		Object.defineProperty(hostCarrier, hostPromisifySymbol, {
+			value: true,
+			enumerable: true,
+			configurable: true
+		});
+		const vm6 = new VM({sandbox: {hostCarrier}});
+		const extractedPromisify = vm6.run(`
+			const symbols = Object.getOwnPropertySymbols(hostCarrier);
+			symbols.find(s => s.description === 'nodejs.util.promisify.custom');
+		`);
+
+		assert.strictEqual(
+			extractedPromisify,
+			undefined,
+			'nodejs.util.promisify.custom should be filtered from Object.getOwnPropertySymbols results'
+		);
+
+		const vm7 = new VM({sandbox: {hostCarrier}});
+		const descsPromisify = vm7.run(`Object.getOwnPropertyDescriptors(hostCarrier)`);
+
+		assert.strictEqual(
+			hostPromisifySymbol in descsPromisify,
+			false,
+			'Object.getOwnPropertyDescriptors should not include nodejs.util.promisify.custom'
 		);
 	});
 
