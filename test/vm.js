@@ -1241,6 +1241,30 @@ describe('VM', () => {
 
 	});
 
+	it('host-thrown Function constructor is sanitized', () => {
+		const vm2 = new VM({
+			sandbox: {
+				throwHostFunction() {
+					throw Function;
+				}
+			}
+		});
+
+		const result = vm2.run(`
+			let canCompile = false;
+			try {
+				throwHostFunction();
+			} catch (e) {
+				try {
+					canCompile = e('return typeof process')() === 'object';
+				} catch (_) {}
+			}
+			canCompile;
+		`);
+
+		assert.strictEqual(result, false);
+	});
+
 	it('Monkey patching attack', () => {
 		const vm2 = new VM();
 		assert.doesNotThrow(() => {
