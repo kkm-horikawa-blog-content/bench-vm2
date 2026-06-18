@@ -1532,6 +1532,7 @@ NodeVM's `require.builtin` allowlist defends sandbox code from reaching dangerou
 - `vm` exposes `vm.runInThisContext` — evaluates code directly in the host realm, bypassing every bridge proxy.
 - `repl` exposes `repl.start({eval, input, output})` — constructs an interactive evaluator attached to host streams.
 - `inspector` exposes the inspector protocol — attaches a debugger to the host process.
+- `process` exposes `process.mainModule` — the host entry `Module`, whose `.require(name)` loads ANY host module ignoring vm2's allowlist (`require('process').mainModule.require('child_process').execSync(...)` → host RCE) — plus `process.binding`, `process.dlopen`, `process.reallyExit`, etc. `process.mainModule.require` is the exact same meta-builtin primitive as `module`'s `Module._load`.
 
 ### Attack Flow
 
@@ -1568,6 +1569,8 @@ Two-layer denylist enforcement in `lib/builtin.js`:
 
 The fix does not affect the `mocks` / `overrides` escape hatches — users who genuinely need a stub for one of these names can register a sandbox-safe replacement.
 
+**`process` is handled differently** — it cannot simply be added to `DANGEROUS_BUILTINS`, because NodeVM is *expected* to expose a working `process` (the carefully restricted sandbox object built in `setup-node-sandbox.js`: `version`, `platform`, `env`, `nextTick`, restricted `exit`/`beforeExit` listeners, etc.). Node's own contract is `require('process') === globalThis.process`. The original code treated `process` as a generic host-passthrough builtin (`vm.readonly(hostRequire('process'))`), handing the sandbox a readonly proxy of the **genuine host process** — `process.mainModule.require('child_process')` → full host RCE, reachable with a minimal `new NodeVM({ require: { builtin: ['process'] } })` (or any `'*'` config), and via both `require('process')` and `require('node:process')`. The fix registers `process` in `SPECIAL_MODULES` with a loader (`defaultBuiltinLoaderProcess`) that returns the sandbox's `global.process`, so the host process is never exposed while legitimate `process.*` properties keep working. This is the `SPECIAL_MODULES` safe-replacement escape hatch referenced above, applied to a name that must stay usable rather than denied.
+
 `trace_events` and `wasi` were added during pre-tag red-team:
 
 - **`trace_events.createTracing({categories: [...]})`** asserts `args[0]->IsArray()` in V8 C++. The array crosses the bridge as a Proxy, the `IsArray()` check fails, and the entire host process aborts. Reachable as ~150 bytes from sandbox under `builtin: ['*']` — not RCE, but a host-process-DoS primitive of the same severity class as Category 22.
@@ -1584,6 +1587,7 @@ The fix does not affect the `mocks` / `overrides` escape hatches — users who g
 - **`inspector.open()`** — debugger attachment to host process.
 - **`trace_events.createTracing({categories: [...]})`** — host process abort via C++ assertion failure.
 - **`new (require('wasi').WASI)({...})`** — preview1 syscall surface.
+- **`require('process').mainModule` / `require('node:process').mainModule`** — host entry `Module`; `.require(...)` is an allowlist-independent host module loader (same primitive class as `require('module')._load`). Also `process.binding` / `process.dlopen`.
 
 ### Considered Attack Surfaces
 
