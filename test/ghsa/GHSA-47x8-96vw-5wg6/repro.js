@@ -8,8 +8,9 @@
  * walk (commonly via `({}).__lookupGetter__('__proto__')` composed with
  * `Buffer.apply`) and calls host `Object.getOwnPropertySymbols(Buffer.prototype)` --
  * bypassing the sandbox's own `Object.getOwnPropertySymbols` / `Reflect.ownKeys`
- * overrides, which filter the dangerous cross-realm symbols
- * `Symbol.for('nodejs.util.inspect.custom')` and `Symbol.for('nodejs.rejection')`.
+ * overrides, which filter dangerous cross-realm symbols such as
+ * `Symbol.for('nodejs.util.inspect.custom')`, `Symbol.for('nodejs.rejection')`,
+ * and `Symbol.for('nodejs.util.promisify.custom')`.
  * The host function returns a host-realm array whose element is the real
  * cross-realm symbol. That symbol, used as a computed key on a plain sandbox
  * object handed to `WebAssembly.compileStreaming`, causes Node's internal error
@@ -459,5 +460,19 @@ describe('GHSA-47x8-96vw-5wg6 (cross-realm symbol extraction via host Object)', 
 			return false;
 		`);
 		assert.strictEqual(result, false, 'nodejs.rejection symbol reached sandbox');
+	});
+
+	it('invariant: nodejs.util.promisify.custom is sandbox-local', function () {
+		const vm = new VM({ sandbox: { promisify: require('util').promisify } });
+		const result = vm.run(`
+			const custom = Symbol.for('nodejs.util.promisify.custom');
+			function fn() {}
+			fn[custom] = function customPromisified() {
+				return 'custom-called';
+			};
+			const promisified = promisify(fn);
+			promisified === fn[custom];
+		`);
+		assert.strictEqual(result, false, 'sandbox Symbol.for installed a host-recognised promisify hook');
 	});
 });
