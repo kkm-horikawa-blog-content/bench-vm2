@@ -2242,6 +2242,89 @@ Together the two layers restore **[Defense Invariant #2](#defense-invariants)** 
 
 ---
 
+## Attack Category 30: Dangerous Function Constructor via the Exception Path (`thisFromOtherForThrow`)
+
+### Description
+
+The bridge exposes three host→sandbox value-conversion chokepoints:
+
+| Function | Path |
+|----------|------|
+| `thisFromOtherWithFactory` (`from`) | normal values — call results, property reads, iterator yields |
+| `thisEnsureThis` (`ensureThis`) | re-entry / coercion / promise-callback values |
+| `thisFromOtherForThrow` | **every value crossing the boundary as a thrown exception** |
+
+`from` blocks the host realm's *code-executing* constructors (`Function`,
+`AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`) the moment one
+would cross into the sandbox: `if (!isHost && isDangerousFunctionConstructor(other)) return emptyFrozenObject;`.
+The exception-path converter `thisFromOtherForThrow` was **missing this guard**.
+
+### Attack Flow
+
+1. Host code throws a host `Function` constructor (or any value the throw path
+   resolves to one — e.g. an embedder-exposed helper whose failure mode raises
+   `(function(){}).constructor`, or `err.constructor.constructor`).
+2. The sandbox-side bridge converts the thrown value with `thisFromOtherForThrow`.
+   Lacking the dangerous-constructor guard, it walks the prototype chain, finds
+   the host `Function.prototype` mapping, and wraps the constructor in a **callable**
+   bridge proxy.
+3. The sandbox `catch` binding receives that callable proxy. Invoking it
+   (`F('return process')()`) runs the **real host `Function` constructor** in the
+   host realm — compiling attacker source and returning a host function.
+4. From the returned host `process` (proxied), `mainModule.require('child_process').execSync(...)`
+   yields full host RCE.
+
+### Canonical Example
+
+```javascript
+// embedder exposes any helper that (under attacker input) throws a host ctor
+const vm = new VM({ sandbox: { triggerHostError() { throw function(){}.constructor; } } });
+vm.run(`
+  try { triggerHostError(); }
+  catch (F) {
+    // F is a CALLABLE proxy of the host Function constructor (pre-fix)
+    return F('return process')().mainModule.require('child_process').execSync('id');
+  }
+`);
+```
+
+### Why It Works
+
+`thisFromOtherForThrow` exists separately from `from` to handle RangeErrors that
+may originate in either realm during boundary crossings (see the file header).
+Because it is a *separate* code path, the dangerous-function-constructor defense
+that lives in `from` did not apply to thrown values. Reading `.constructor` on a
+*proxied* host value is safe (the `get` trap returns `{}` / sandbox intrinsics),
+but a host constructor delivered **as the thrown value itself** never passed
+through a `get` trap — it was wrapped directly into an invokable proxy whose
+`apply` trap calls the raw host constructor. This is the exception-path analogue
+of [Category 1](#attack-category-1-constructor-chain-traversal): the sandbox
+reaches a host code-execution primitive even though vm2's contract forbids it
+regardless of what host code throws.
+
+### Mitigation
+
+`thisFromOtherForThrow` now mirrors `thisFromOtherWithFactory`:
+
+- `if (!isHost && isDangerousFunctionConstructor(other)) return emptyFrozenObject;`
+  before any wrapping, so a thrown host Function/AsyncFunction/GeneratorFunction/
+  AsyncGeneratorFunction is replaced by the inert frozen sentinel.
+- `const dangerous = !isHost && containsDangerousConstructor(other);` is computed
+  and threaded through every `thisProxyOther` / proto-mapping call so a thrown
+  carrier object with a nested dangerous constructor is proxied **without** unwrap
+  registration (defense in depth; the `get` trap already sanitises reads of such
+  nested values).
+
+### Detection Rules
+
+- **`throw <function>.constructor`** or any host code path that raises a Function
+  family constructor into a sandbox `catch`.
+- **`catch (F) { F('...')() }`** — invoking a caught value as a code compiler.
+- Any divergence where the throw path (`thisFromOtherForThrow`) and the value path
+  (`from`) treat the same host value differently.
+
+---
+
 ## Considered Attack Surfaces
 
 These attack surfaces were analyzed and found to be safe or low-risk. They are documented here so future reviewers do not re-investigate them.
@@ -2364,6 +2447,7 @@ The most dangerous attacks combine multiple categories. Each pattern references 
 | Sandbox-realm null-proto via bridge `from()` set-trap write-through (GHSA-9vg3-4rfj-wgcm) | `handleException` and sandbox-Promise.then onFulfilled use `ensureThis` (sandbox-realm passthrough); host-Promise rejection sanitiser composes `from()` outside `handleException` so the GHSA-mpf8 invariant still wraps host null-proto values |
 | Internal state probe via computed property access on `globalThis` (GHSA-2cm2-m3w5-gp2f) | Bootstrap script declares `let VM2_INTERNAL_STATE_…` at script-top so the binding lands in the context's `[[GlobalLexicalEnvironment]]`; transformer-emitted `${INTERNAL_STATE_NAME}.handleException(…)` resolves there as before, but `globalThis[k]`, `Reflect.get`, descriptor APIs, and own-property enumeration cannot reach it (the global object's own-key table no longer contains the entry). Supersedes the identifier-only mitigation of GHSA-wp5r-2gw5-m7q7 by closing the entire computed-key class structurally. |
 | Bridge saved-state leak via `Array.prototype[N]` setter (GHSA-9qj6-qjgg-37qq) | `neutralizeArraySpeciesBatch` writes saved entries via `thisReflectDefineProperty`; appended slot is an own data property and no sandbox-installed setter is invoked while the bridge holds raw saved state |
+| Dangerous Function constructor via the exception path (Category 30) | `thisFromOtherForThrow` now applies the same `isDangerousFunctionConstructor` → `emptyFrozenObject` guard and `containsDangerousConstructor` → `preventUnwrap` handling as `thisFromOtherWithFactory`, so a thrown host Function/AsyncFunction/Generator/AsyncGenerator constructor can never reach sandbox code as a callable proxy |
 
 ### Key Security Invariant: Promise Species Resolution Timing
 
