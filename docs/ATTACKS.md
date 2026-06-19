@@ -379,6 +379,33 @@ V8's `Error.prepareStackTrace` API provides access to CallSite objects that refe
 
 `Error.prepareStackTrace` is initialised to `defaultSandboxPrepareStackTrace` at sandbox bootstrap (post-GHSA-v27g hardening) and the property descriptor's setter substitutes the safe default whenever sandbox code assigns a non-function value (`undefined`, `null`, etc.). V8 therefore never falls through to Node's host-side `prepareStackTraceCallback` (which throws on Symbol-named errors and emits absolute host paths). `defaultSandboxPrepareStackTrace` itself handles Symbol names, Proxy objects, and other exotic types without throwing. CallSite metadata getters (`getFileName`, `getLineNumber`, `getFunctionName`, etc.) redact host frames; `getEvalOrigin` redacts unconditionally because its return string can embed a host path. CallSite `getThis()` and `getFunction()` always return `undefined`. `SuppressedError` and `AggregateError` are in `errorsList` in `bridge.js` so their prototypes are proto-mapped and their bridge-crossing instances structurally-collapsed.
 
+### Variant: prototype-severing the `ensureThis` re-entry converter
+
+A host error/object becomes an escape vehicle if it can be coerced back into the
+sandbox **raw** (unwrapped). The re-entry chokepoint `ensureThis` (`thisEnsureThis`
+in `bridge.js`, used by `handleException`, the sandbox `Promise.prototype.then/catch`
+wrappers, `Error.prepareStackTrace`'s `ensureThis(sst)`, `makeSafeHandlerArgs`, and
+`AggregateError`/`SuppressedError` recursion) resolves a value's realm by walking its
+prototype chain against the proto-mapping table. Unlike its siblings
+`thisFromOtherWithFactory` / `thisFromOtherForThrow` — which **always** wrap an
+unmapped host value via `thisProxyOther` — `ensureThis` historically fell through with
+`return other` when the chain resolved no mapping. An attacker exploited that
+asymmetry by **severing the prototype chain** of a host value that had already crossed
+the bridge (set `__proto__` to `null`, or splice in an unmapped intermediate
+prototype), then re-entering through an `ensureThis` path: the walk found no mapping and
+`ensureThis` handed back the **raw host object**, giving `value.constructor.constructor`
+= host `Function` → RCE.
+
+**Mitigation:** `ensureThis` now consults the host→sandbox cache (`mappingOtherToThis`)
+*before* the prototype walk and returns the canonical sandbox proxy for any value
+already known to be host-realm — restoring the "never return an unmapped host value
+raw" invariant that the sibling converters enforce. Genuine sandbox-realm values are
+never keys in that cache, so they still pass through unchanged, preserving the
+GHSA-9vg3-4rfj-wgcm requirement that sandbox null-proto values are *not* wrapped (wrapping
+a sandbox object as host is itself an RCE via the proxy `set`-trap unwrap). The check
+relies only on the module-private WeakMap and init-time-cached `Reflect`/`WeakMap`
+references, so it cannot be poisoned by sandbox code.
+
 ### Detection Rules
 
 - **`Error.prepareStackTrace`** assignment -- accessing V8 stack internals.
@@ -386,6 +413,7 @@ V8's `Error.prepareStackTrace` API provides access to CallSite objects that refe
 - **`error.name = Symbol()`** -- forces TypeError during string coercion (Error Generation Primitive).
 - **Accessing `.stack` property on errors** in conjunction with prepareStackTrace.
 - **Errors with unusual prototype manipulation** before throwing.
+- **`Object.setPrototypeOf(x, null)` / `x.__proto__ = null` on a value that previously crossed the bridge, followed by re-entry** (throw+catch, promise resolution/rejection, prepareStackTrace) -- attempt to defeat realm resolution in `ensureThis` and obtain a raw host object.
 - **`Error.cause`** -- set by user code (not V8 internals), so `ensureThis` handles it; but worth noting as a potential carrier of host references.
 
 ---
@@ -2364,6 +2392,7 @@ The most dangerous attacks combine multiple categories. Each pattern references 
 | Sandbox-realm null-proto via bridge `from()` set-trap write-through (GHSA-9vg3-4rfj-wgcm) | `handleException` and sandbox-Promise.then onFulfilled use `ensureThis` (sandbox-realm passthrough); host-Promise rejection sanitiser composes `from()` outside `handleException` so the GHSA-mpf8 invariant still wraps host null-proto values |
 | Internal state probe via computed property access on `globalThis` (GHSA-2cm2-m3w5-gp2f) | Bootstrap script declares `let VM2_INTERNAL_STATE_…` at script-top so the binding lands in the context's `[[GlobalLexicalEnvironment]]`; transformer-emitted `${INTERNAL_STATE_NAME}.handleException(…)` resolves there as before, but `globalThis[k]`, `Reflect.get`, descriptor APIs, and own-property enumeration cannot reach it (the global object's own-key table no longer contains the entry). Supersedes the identifier-only mitigation of GHSA-wp5r-2gw5-m7q7 by closing the entire computed-key class structurally. |
 | Bridge saved-state leak via `Array.prototype[N]` setter (GHSA-9qj6-qjgg-37qq) | `neutralizeArraySpeciesBatch` writes saved entries via `thisReflectDefineProperty`; appended slot is an own data property and no sandbox-installed setter is invoked while the bridge holds raw saved state |
+| Raw host value via prototype-severed `ensureThis` re-entry | `thisEnsureThis` consults the `mappingOtherToThis` cache before the prototype walk, returning the canonical sandbox proxy for any already-known host value even when its prototype chain is severed/unmapped; matches the sibling converters' "never return an unmapped host value raw" invariant while still passing genuine sandbox-realm values through unchanged (GHSA-9vg3-4rfj-wgcm) |
 
 ### Key Security Invariant: Promise Species Resolution Timing
 
