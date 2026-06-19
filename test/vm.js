@@ -1382,6 +1382,43 @@ describe('VM', () => {
 		`), /not a function|Cannot read propert(y|ies)/);
 	});
 
+	it('bound Function constructor cannot be invoked across the bridge', () => {
+		// SECURITY: the bridge neutralizes the bare host Function-family constructors
+		// (replacing them with a frozen empty object), but the dangerous-constructor
+		// gate compared by identity, so a *bound* wrapper such as `Function.bind(null)`
+		// slipped through as an ordinary callable proxy. Invoking it ran the host
+		// Function constructor and yielded full host-realm RCE. Every bound form
+		// (direct, nested, re-bound, pre-bound args, async/generator variants) must be
+		// neutralized to a non-callable value.
+		const variants = {
+			directBound: Function.bind(null),
+			doubleBound: Function.bind(null).bind(null),
+			preBoundArg: Function.bind(null, 'return process'),
+			nested: { deep: { fn: Function.bind(null) } },
+			asyncBound: (async function () {}).constructor.bind(null),
+			genBound: (function* () {}).constructor.bind(null),
+		};
+		const vm2 = new VM({ sandbox: variants });
+		assert.throws(() => vm2.run("directBound('return process')().mainModule.require('child_process').execSync('echo PWNED')"), /not a function/);
+		assert.throws(() => vm2.run("doubleBound('return process')()"), /not a function/);
+		assert.throws(() => vm2.run("preBoundArg()()"), /not a function/);
+		assert.throws(() => vm2.run("nested.deep.fn('return process')()"), /not a function/);
+		assert.throws(() => vm2.run("asyncBound('return process')()"), /not a function/);
+		assert.throws(() => vm2.run("genBound('return process')()"), /not a function/);
+	});
+
+	it('legitimate bound functions of benign host functions still work', () => {
+		// The bound-constructor fix must NOT break ordinary pre-bound host functions
+		// (a common embedder pattern). Only Function-family targets are neutralized.
+		const counter = { base: 100, add(x) { return this.base + x; } };
+		const vm2 = new VM({ sandbox: {
+			boundAdd: counter.add.bind(counter),
+			boundArrow: ((a, b) => a * b).bind(null),
+		} });
+		assert.strictEqual(vm2.run('boundAdd(5)'), 105);
+		assert.strictEqual(vm2.run('boundArrow(6, 7)'), 42);
+	});
+
 	it('getOwnPropertyDescriptor Function extraction via Object.entries attack', () => {
 		// This attack extracts the Function constructor from a property descriptor
 		// using Object.entries() to bypass direct property access protections.

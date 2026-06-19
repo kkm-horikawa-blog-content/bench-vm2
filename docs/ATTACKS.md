@@ -2242,6 +2242,50 @@ Together the two layers restore **[Defense Invariant #2](#defense-invariants)** 
 
 ---
 
+## Attack Category 30: Bound Function-Constructor Bypass of the Dangerous-Constructor Gate
+
+**Uses**: [Category 1: Constructor Chain](#attack-category-1-prototype-chain-traversal), [Category 10: Built-in Function Exploitation](#attack-category-10-built-in-function-exploitation)
+
+### Description
+
+The bridge neutralizes the four host code-executing constructors — `Function`, `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction` — by replacing them with `emptyFrozenObject` the moment they cross into the sandbox (`isDangerousFunctionConstructor` in `thisFromOtherWithFactory`, mirrored by the `get` trap's `constructor` case and `getOwnPropertyDescriptorDesc`). The gate compared **by identity** against the four cached constructors.
+
+A **bound** wrapper of one of these constructors — `Function.bind(null)` — is a *distinct* object whose `[[BoundTargetFunction]]` is the Function constructor but which is not `===` any cached constructor. It therefore passed the gate untouched and was wrapped as an ordinary callable bridge proxy. When the sandbox invoked that proxy, the `apply` trap ran `otherReflectApply(boundFn, …)` in the host realm, executing the underlying Function constructor and producing arbitrary host functions — full host-realm RCE.
+
+The shallow `containsDangerousConstructor` check also missed it (`isDangerousFunctionConstructor(boundFn)` was false), so the wrapping proxy was additionally registered as unwrappable-eligible.
+
+This requires the embedder to expose a host bound function whose target is a Function-family constructor (directly, nested inside an exposed object, behind a getter, etc.). The bound wrapper crosses host→sandbox through the bridge's value marshalling — the stack trace of the escape passes through `thisFromOtherWithFactory`.
+
+### Attack Flow
+
+1. The embedder exposes a bound Function-family constructor, e.g. `new VM({ sandbox: { boundFn: Function.bind(null) } })` (also reachable nested, double-bound `Function.bind(null).bind(null)`, pre-bound `Function.bind(null, 'code')`, or via a getter).
+2. The sandbox reads `boundFn` — a plain callable proxy, because the identity gate did not recognize the bound wrapper.
+3. `boundFn('return process')()` invokes the proxy → `apply` trap → host Function constructor runs in the host realm and returns a host function.
+4. `…().mainModule.require('child_process').execSync(cmd)` completes the canonical escape chain.
+
+### Canonical Example
+
+```javascript
+const vm = new VM({ sandbox: { boundFn: Function.bind(null) } });
+vm.run("boundFn('return process.mainModule.require(`child_process`).execSync(`id`).toString()')()");
+```
+
+### Why It Works
+
+`isDangerousFunctionConstructor` and `isThisDangerousFunctionConstructor` performed pure identity comparisons (`value === otherFunctionCtor || …`). `Function.bind(null) !== Function`, and a bound function has no own `constructor` data property for the shallow `containsDangerousConstructor` scan to catch, so the wrapper evaded every layer that neutralizes the bare constructor. The invariant *"a host code-execution capability never reaches sandbox code in invocable form"* was broken: the capability arrived wrapped in an ordinary proxy rather than the inert `emptyFrozenObject`.
+
+### Mitigation
+
+`lib/bridge.js` now detects bound wrappers of the Function-family constructors and routes them through the same neutralization as the bare constructors. V8 exposes no API to read `[[BoundTargetFunction]]`, so the detection is structural: a bound function (a) has **no own `prototype`** property (real function constructors always do) and (b) carries a `name` of the form `"bound " + targetName`, with the prefix nested once per re-bind. `resolveBoundFunctionTargetName` strips the `"bound "` prefixes and `isBoundDangerousFunctionConstructor` compares the resolved name against the four constructor names (realm-independent ECMAScript constants). Both `isDangerousFunctionConstructor` (host realm) and `isThisDangerousFunctionConstructor` (sandbox realm) consult it, so the bound wrapper is replaced with `emptyFrozenObject` on direct, nested, getter, and re-bound paths alike. Ordinary bound functions of benign host functions (`obj.method.bind(obj)`) are unaffected — only Function-family targets match.
+
+### Detection Rules
+
+- **A host function with no own `prototype` whose `name` resolves (after stripping `bound ` prefixes) to `Function` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction`** — neutralized to `emptyFrozenObject`.
+- **`Function.bind(...)` / `(async function(){}).constructor.bind(...)` exposed in the sandbox** — invoking the wrapper now throws (`… is not a function`).
+- **Embedder exposing any pre-bound dynamic-code constructor** — even nested or behind a getter.
+
+---
+
 ## Considered Attack Surfaces
 
 These attack surfaces were analyzed and found to be safe or low-risk. They are documented here so future reviewers do not re-investigate them.
@@ -2333,6 +2377,7 @@ The most dangerous attacks combine multiple categories. Each pattern references 
 | Attack | Defense |
 |--------|---------|
 | Constructor chain | Returns `{}` for Function constructor access; `isThisDangerousFunctionConstructor` blocks all variants |
+| Bound Function-constructor bypass | `resolveBoundFunctionTargetName` + `isBoundDangerousFunctionConstructor` neutralize bound wrappers (`Function.bind(null)`, re-bound, pre-bound, nested) of the Function/AsyncFunction/GeneratorFunction/AsyncGeneratorFunction constructors to `emptyFrozenObject`; ordinary bound functions are unaffected |
 | __proto__ access | Intercepts and returns sandbox-side prototype |
 | Proxy traps | Wraps Proxy constructor, sanitizes handler objects, null-prototype handlers |
 | Symbol.species (Promise) | Unconditionally sets `p.constructor = localPromise` as own data property before every `.then()`/`.catch()` (eliminates TOCTOU) |
